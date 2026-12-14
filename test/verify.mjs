@@ -119,12 +119,12 @@ function makeResponse() {
 
 /** 假的 HTTP 请求对象：监听器注册完成后再喂 body。 */
 // 端口只是夹具：判定只看 hostname 是不是回环，所以随便挑一个中性值即可。
-function makeRequest({ method = 'GET', body, host = '127.0.0.1:8080', address = '127.0.0.1', url = '/' } = {}) {
+function makeRequest({ method = 'GET', body, host = '127.0.0.1:8080', address = '127.0.0.1', url = '/', headers } = {}) {
   const listeners = {}
   const request = {
     method,
     url,
-    headers: { host },
+    headers: { host, ...headers },
     socket: { remoteAddress: address },
     destroyed: false,
     on(event, callback) {
@@ -171,7 +171,14 @@ async function readPreview(ctx, options) {
 /** 提交一次变更。 */
 async function sendMutate(ctx, body, options) {
   const response = makeResponse()
-  await routeOf(ctx, MUTATE_PATH).handler(makeRequest({ method: 'POST', body, ...options }), response)
+  // 0.8.0 起 mutate 路由要求 `content-type: application/json`（CSRF 纵深防御），
+  // 不带会被 415 挡在解析之前。
+  await routeOf(ctx, MUTATE_PATH).handler(makeRequest({
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body,
+    ...options,
+  }), response)
   return { status: response.captured.status, payload: response.json() }
 }
 
@@ -687,7 +694,8 @@ await check('状态接口：带 cwd 时给出工作区视角与最终生效来�
   const picked = (await readState(ctx, { url: `${STATUS_PATH}?sessionId=s9&cwd=${encodeURIComponent('/w/view')}` })).payload.value
   assert.deepEqual(picked.workspace.persona, { id: 'acha', name: '阿茶' })
   assert.equal(picked.workspace.cwd, '/w/view')
-  assert.deepEqual(picked.effective, { id: 'acha', name: '阿茶', source: 'workspace' })
+  // 0.8.0 起 effective 多带 `enabled`：dock 靠它区分「选中但已停用」，不能丢。
+  assert.deepEqual(picked.effective, { id: 'acha', name: '阿茶', source: 'workspace', enabled: true })
   assert.equal(picked.personas.find((persona) => persona.id === 'acha').workspacePick, true)
 
   const other = (await readState(ctx, { url: `${STATUS_PATH}?cwd=${encodeURIComponent('/w/other')}` })).payload.value
@@ -1015,6 +1023,37 @@ await check('接口：注册了四条回环路由，且只依赖 webServer', () 
     [MUTATE_PATH, PERSONA_PATH, PREVIEW_PATH, STATUS_PATH].sort(),
   )
   assert.ok(ctx.state.routes.every((route) => route.kind === 'exact'))
+  // DSH 0.3.0 起 WebServer 路由缺省 auth='required'：浏览器直连会 401/503。
+  // 这四条都是浏览器直接 fetch 的接口，必须显式 anonymous（回环/来源校验在 handler 里）。
+  assert.deepEqual(
+    ctx.state.routes.map((route) => [route.path, route.auth]).sort(),
+    [
+      [MUTATE_PATH, 'anonymous'],
+      [PERSONA_PATH, 'anonymous'],
+      [PREVIEW_PATH, 'anonymous'],
+      [STATUS_PATH, 'anonymous'],
+    ].sort(),
+    '每条浏览器直连路由都必须声明 auth: anonymous',
+  )
+})
+
+await check('静态判据：每个 webServer 路由注册都显式写了 auth（缺一条即失败）', () => {
+  const source = fs.readFileSync(path.join(root, 'lib', 'index.js'), 'utf8')
+  // DSH 0.3.0 起缺省 auth='required'：只要少写一条，浏览器那侧就是静默 401/503，
+  // 而不是启动时报错——所以必须用源码判据兜住，不能只靠运行时那四条。
+  const calls = [...source.matchAll(/webServer\.(register|registerFallback|registerUpgrade)\s*\(/g)]
+  assert.ok(calls.length >= 4, `应找到四条路由注册，实际 ${calls.length} 条`)
+  for (const call of calls) {
+    const from = call.index
+    // 只认对象字面量里的 `handler:` 键（注释里也会出现 handler 这个词）。
+    const head = /\n[\t ]*handler\s*:/.exec(source.slice(from))
+    assert.ok(head !== null, `${call[1]} 注册里找不到 handler`)
+    assert.match(
+      source.slice(from, from + head.index),
+      /auth\s*:/,
+      `${call[1]} 注册缺少显式 auth：${source.slice(from, from + 70)}...`,
+    )
+  }
 })
 
 // ---------------------------------------------------------------- 预览接口（0.7.5）]
@@ -2878,6 +2917,103 @@ await check('会话选择：多实例写盘会合并，不互相覆盖', () => {
   assert.equal(onDisk['session-a1'], 'acha')
   assert.equal(onDisk['session-a2'], 'dafeiyu')
   assert.equal(onDisk['session-b1'], 'tinglan', '另一实例写入的条目不能被覆盖掉')
+})
+
+// ------------------------------------------------ 0.8.0 基线 × 仓库增量的差分判据
+
+await check('差分 1：普通写盘不会把 clock / truncate 重置成默认值（mergeStore 标量合并）', async () => {
+  const file = plugin.personaStorePath()
+  fs.rmSync(file, { force: true })
+  const ctx = makeCtx()
+  plugin.apply(ctx, undefined)
+
+  assert.equal((await sendMutate(ctx, { action: 'set-clock', enabled: false })).payload.ok, true)
+  assert.equal((await sendMutate(ctx, { action: 'set-truncate', enabled: true, max: 4000 })).payload.ok, true)
+  const before = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(before.clock.enabled, false)
+  assert.equal(before.truncate.enabled, true)
+
+  // 关键：再触发一次**普通**写盘（走 writeStore → mergeStore 三方合并）。
+  // 0.8.0 的 mergeStore 从 emptyStore() 重建；不显式合并这两个字段就会被静默重置。
+  assert.equal((await sendMutate(ctx, { action: 'set-current', id: 'acha' })).payload.ok, true)
+  const after = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(after.clock.enabled, false, '普通写盘后 clock.enabled 不能被重置成默认的 true')
+  assert.deepEqual(after.truncate, { enabled: true, max: 4000 }, '普通写盘后 truncate 不能被重置成默认值')
+
+  const reopened = plugin.readStore()
+  assert.equal(reopened.clock.enabled, false)
+  assert.deepEqual(reopened.truncate, { enabled: true, max: 4000 })
+})
+
+await check('差分 2：预览的段顺序 / 文本与真注入逐段相等（sectionDefs 同源），截断一致', async () => {
+  fs.rmSync(plugin.personaStorePath(), { force: true })
+  const suffix = '【后缀段】'
+  const ctx = makeCtx()
+  plugin.apply(ctx, { suffix })
+  // 打开截断，让人设正文确实被改短——预览必须跟着短，否则「同源」是空话。
+  assert.equal((await sendMutate(ctx, { action: 'set-truncate', enabled: true, max: 200 })).payload.ok, true)
+
+  // 先取预览（clock 预览不推进 lastSeen），再求值真注入，两边看到同一份 lastSeen。
+  const preview = (await readPreview(ctx, { url: PREVIEW_PATH })).payload.value
+  const injected = ctx.state.sections
+    .map((section) => ({
+      name: section.name,
+      order: section.order,
+      text: typeof section.text === 'function' ? section.text() : section.text,
+    }))
+    .sort((a, b) => a.order - b.order)
+
+  assert.deepEqual(
+    preview.sections.map((section) => [section.name, section.order]),
+    injected.map((section) => [section.name, section.order]),
+    '预览的段顺序必须等于真注册顺序',
+  )
+  for (const section of preview.sections) {
+    const real = injected.find((entry) => entry.name === section.name)
+    assert.ok(real, `预览里的 ${section.name} 在注册表里必须存在`)
+    assert.equal(section.text, real.text, `预览里的 ${section.name} 文本必须等于真注入文本`)
+  }
+  const personaSection = preview.sections.find((section) => section.name === 'dafeiyu:persona')
+  assert.equal(personaSection.text.length, 200, '预览必须反映截断后的真实注入长度')
+})
+
+await check('差分 3：0.8.0 的记忆摘要仍在（按人设 id 读另一插件的记忆文件）', async () => {
+  const memDir = path.join(testHome, 'storages', 'dsh-remote-dafeiyu', 'memory')
+  fs.mkdirSync(memDir, { recursive: true })
+  fs.writeFileSync(path.join(memDir, 'dafeiyu.json'), JSON.stringify({
+    entries: [
+      { text: '用户喜欢简短回答', importance: 5 },
+      { text: '用户是后端', importance: 3 },
+    ],
+  }))
+
+  const ctx = makeCtx()
+  plugin.apply(ctx, undefined)
+  const value = (await readState(ctx)).payload.value
+  const persona = value.personas.find((entry) => entry.id === 'dafeiyu')
+  assert.ok(persona.memory, '0.8.0 的 personas[].memory 字段不能丢')
+  assert.equal(persona.memory.exists, true)
+  assert.equal(persona.memory.count, 2)
+  assert.equal(persona.memory.injectCount, 2, '注入预算内的条数应被算出来')
+})
+
+await check('差分 4：0.8.0 的会话清理 prune 仍在，只删非存活条目并落盘', async () => {
+  const file = plugin.sessionPicksPath()
+  fs.rmSync(file, { force: true })
+  const picks = plugin.createSessionPicks()
+  picks.set('alive-1', 'acha')
+  picks.set('dead-1', 'tinglan')
+
+  const ctx = makeCtx()
+  plugin.apply(ctx, undefined)
+  const res = await sendMutate(ctx, { action: 'prune-sessions', liveSessionIds: ['alive-1'] })
+  assert.equal(res.payload.ok, true, res.payload.error)
+  assert.equal(res.payload.removed, 1)
+  assert.equal(res.payload.value.sessionCount, 1)
+
+  const onDisk = JSON.parse(fs.readFileSync(file, 'utf8')).picks
+  assert.equal(onDisk['alive-1'], 'acha', '存活会话的选择必须保留')
+  assert.equal(onDisk['dead-1'], undefined, '已失效会话的条目必须被清掉')
 })
 
 // 清理临时 home

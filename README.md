@@ -408,16 +408,26 @@ CI 里的用户名常常就是 `root` 这类普通英文单词 —— 那会把 
 | `0.2.1-alpha.4` | ✅ compatible |
 | `0.2.1-rc.2` | ✅ compatible |
 | `0.2.1-rc.3` | ✅ compatible（起始页 chip 的 `conversation.hero.options` 就是这一版引入的） |
+| `0.2.1-rc.5` | ✅ compatible |
+| `0.3.0-rc.1` | ✅ compatible（`section()` / `getSectionOrder()` 签名未变；WebServer 路由改为显式 `auth: 'anonymous'`） |
 
 > 起始页 chip 依赖的 `conversation.hero.options` 插槽从 `0.2.1-rc.3` 起才有。
 > 更老的宿主没有它，`slots.inject` 不会回调，chip 不显示，其余功能不受影响。
 
+> DSH 0.3.0 起 WebServer 路由缺省 `auth='required'`：插件对浏览器直连的接口都显式声明
+> `auth: 'anonymous'`，回环与来源校验仍在 handler 里做，安全性不变。
+
 同一份清单也声明在 `package.json` 的 `dsh.compatibility.dshReleases` 里，供插件目录读取。
 **没列出的版本 = 没实测过**，不是"已知不兼容"——想确认可以自己跑 `npm test`。
 
+> 上游没有承诺 DSH 的 semver 稳定性，所以 `engines.dsh` 只卡下界
+> （`^0.2.0-rc.2 || >=0.3.0-rc.1`，**不设上界**），避免 0.4 一发布就被版本闸拒装。
+> 代价是"新版本没实测过"：**升级 DSH 后跑一次 `npm test` 复核**——
+> 本插件只依赖 `section()` / `getSectionOrder()` 两个方法和 WebServer 路由，改面很容易发现。
+
 ### 依赖与席位
 
-- peer：`@deepseek-ai/cordis` ^4.0.1、`@deepseek-ai/dsh-system-prompt` ^0.2.0-rc.2、
+- peer：`@deepseek-ai/cordis` ^4.0.1、`@deepseek-ai/dsh-system-prompt` ^0.2.0-rc.2 || >=0.3.0-rc.1、
   `@deepseek-ai/schemastery` ^3.18.4，三者均由运行时提供，故标为 optional peer。
 - 浏览器半侧只依赖平台基线里的 `react` 与 `react/jsx-runtime`，另需
   `@deepseek-ai/dsh-client-ui-renderer`（提供 `slots`）与 `@deepseek-ai/dsh-client-locale`（提供 `locale`）。
